@@ -14,6 +14,7 @@ from pydantic import AnyHttpUrl
 from mcp.server import MCPServer
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
+from mcp.server.transport_security import TransportSecuritySettings
 
 from rag.pipeline import RAGPipeline
 
@@ -271,7 +272,7 @@ def fetch_page(url: str) -> dict:
             "header",
             "noscript",
         ]):
-            element.decompse()
+            element.decompose()
 
         title = soup.title.get_text(strip=True) if soup.title else ""
 
@@ -294,30 +295,43 @@ def fetch_page(url: str) -> dict:
 # --------------------------------------------------
 
 @mcp.tool()
-def rag_retrieve(
+async def rag_retrieve(
     query: str,
     top_k: int = 5,
+    document_type: str | None = None,
+    url: str | None = None,
+    title: str | None = None,
+    candidate_k: int = 20,
+    max_distance: float | None = 0.8,
 ) -> dict:
-    """
-    Search ChromaDB for information relevant to a query.
+    """Retrieve and rerank relevant knowledge from the RAG database."""
 
-    Returns document content, source metadata, and distance.
-    """
+    query = query.strip()
 
-    if not query.strip():
-        raise ValueError("Qeury cannot be empty")
+    if not query:
+        raise ValueError("Query cannot be empty")
 
     top_k = max(1, min(top_k, 10))
+    candidate_k = max(top_k, min(candidate_k, 50))
 
-    rag = get_rag()
-
-    results = rag.retrieve(
+    results = get_rag().retrieve(
         query=query,
         top_k=top_k,
+        document_type=document_type,
+        url=url,
+        title=title,
+        candidate_k=candidate_k,
+        max_distance=max_distance,
     )
 
     return {
         "query": query,
+        "filters": {
+            "document_type": document_type,
+            "url": url,
+            "title": title,
+        },
+        "candidate_count_requested": candidate_k,
         "total_results": len(results),
         "results": results,
     }
@@ -398,4 +412,12 @@ if __name__ == "__main__":
         port=8000,
         stateless_http=True,
         json_response=True,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=[
+                "127.0.0.1:8000",
+                "localhost:8000",
+                urlparse(MCP_PUBLIC_URL).netloc,
+            ],
+        ),
     )
