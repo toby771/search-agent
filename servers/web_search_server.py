@@ -15,6 +15,7 @@ from mcp.server import MCPServer
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 
+from rag.pipeline import RAGPipeline
 
 # --------------------------------------------------
 # 1. Environment configuration
@@ -31,8 +32,32 @@ if not MCP_AUTH_TOKEN or not MCP_PUBLIC_URL:
 RESOURCE_URL = f"{MCP_PUBLIC_URL}/mcp"
 
 
+
 # --------------------------------------------------
-# 2. Bearer token authentication
+# 2. RAG initialization
+# --------------------------------------------------
+
+_rag = None
+
+
+def get_rag() -> RAGPipeline:
+    """
+    Initialize RAGPipeline only when a RAG tool is called.
+    Reuse the same instance afterward.
+    """
+
+    global _rag
+
+    if _rag is None:
+        print("Initializing RAG pipeline...")
+        _rag = RAGPipeline()
+        print("RAG pipeline ready.")
+
+    return _rag
+
+
+# --------------------------------------------------
+# 3. Bearer token authentication
 # --------------------------------------------------
 
 class StaticTokenVerifier(TokenVerifier):
@@ -63,15 +88,13 @@ mcp = MCPServer(
 
 
 # --------------------------------------------------
-# 3. Tool: Search the web
+# 4. Tool: Search the web
 # --------------------------------------------------
 
 @mcp.tool()
 def web_search(query: str, max_results: int = 5) -> list[dict]:
     """
-    Search the web for information about a topic.
-
-    Returns titles, URLs, and snippets for relevant webpages.
+    Search the web and return titles, URLs, and snippets.
     """
 
     if not query.strip():
@@ -93,9 +116,8 @@ def web_search(query: str, max_results: int = 5) -> list[dict]:
         for item in results
     ]
 
-
 # --------------------------------------------------
-# 4. Tool: Search recent news
+# 5. Tool: Search recent news
 # --------------------------------------------------
 
 @mcp.tool()
@@ -138,17 +160,13 @@ def search_news(
         for item in results
     ]
 
-
 # --------------------------------------------------
-# 5. URL safety checks for webpage fetching
+# 6. URL safety checks for webpage fetching
 # --------------------------------------------------
-
 
 def validate_public_url(url: str) -> None:
-    """
-    Only allow public HTTP/HTTPS URLs.
-    Reject localhost and private/internal IP addresses.
-    """
+
+    """Only allow public HTTP/HTTPS URLs."""
 
     parsed = urlparse(url)
 
@@ -183,7 +201,7 @@ def validate_public_url(url: str) -> None:
 
 
 # --------------------------------------------------
-# 6. Tool: Fetch and extract a webpage
+# 7. Tool: Fetch and extract a webpage
 # --------------------------------------------------
 
 @mcp.tool()
@@ -272,8 +290,102 @@ def fetch_page(url: str) -> dict:
         response.close()
 
 # --------------------------------------------------
-# 7. Start MCP server
+# 8. RAG Tool: Retrieve existing knowledge
 # --------------------------------------------------
+
+@mcp.tool()
+def rag_retrieve(
+    query: str,
+    top_k: int = 5,
+) -> dict:
+    """
+    Search ChromaDB for information relevant to a query.
+
+    Returns document content, source metadata, and distance.
+    """
+
+    if not query.strip():
+        raise ValueError("Qeury cannot be empty")
+
+    top_k = max(1, min(top_k, 10))
+
+    rag = get_rag()
+
+    results = rag.retrieve(
+        query=query,
+        top_k=top_k,
+    )
+
+    return {
+        "query": query,
+        "total_results": len(results),
+        "results": results,
+    }
+
+
+# --------------------------------------------------
+# 9. RAG Tool: Ingest new research
+# --------------------------------------------------
+
+@mcp.tool()
+def rag_ingest(
+    title: str,
+    url: str,
+    content: str,
+) -> dict:
+    """
+    Store research webpage content in ChromaDB.
+
+    The content is chunked, embedded, and stored.
+    """
+
+    if not title.strip():
+        raise ValueError("Title cannot be empty")
+
+    if not content.strip():
+        raise ValueError("Content cannot be empty")
+
+    validate_public_url(url)
+
+    if len(content) > 12000:
+        content = content[:12000]
+
+    rag = get_rag()
+
+    count = rag.ingest_document(
+        title=title,
+        url=url,
+        content=content,
+    )
+
+    return {
+        "success": True,
+        "title": title,
+        "url": url,
+        "chunks_created": count,
+        "total_chunks": rag.vector_store.count(),
+    }
+
+
+# --------------------------------------------------
+# 10. RAG Tool: Database statistics
+# --------------------------------------------------
+
+@mcp.tool()
+def rag_stats() -> dict:
+    """Get the number of chunks currently stored in ChromaDB."""
+
+    rag = get_rag()
+
+    return {
+        "total_chunks": rag.vector_store.count(),
+    }
+
+
+# --------------------------------------------------
+# 11. Start MCP server
+# --------------------------------------------------
+
 
 if __name__ == "__main__":
 
