@@ -29,11 +29,11 @@ def chunk_text(
         chunk = text[start:end].strip()
 
         if chunk:
-            chunk.append(chunk)
+            chunks.append(chunk)
 
         if end == len(text):
             break
 
         start = end - overlap
 
-    return chunk
+    return chunks

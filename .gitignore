@@ -4,3 +4,5 @@ __pycache__/
 
 models/
 .ruff_cache/
+chroma_db/
+.search-venv/
