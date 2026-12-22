@@ -1,41 +1,133 @@
+
 import base64
 import json
+import os
 import time
 import urllib.request
 import urllib.error
 import urllib.parse
-import os
 
 from pathlib import Path
 from dotenv import load_dotenv
 
+
+# --------------------------------------------------
+# 1. Load environment variables
+# --------------------------------------------------
+
 HERE = Path(__file__).resolve().parent
+
 ENV_PATH = HERE / ".env"
 
 load_dotenv(ENV_PATH)
+
+CURSOR_API_KEY = os.getenv("CURSOR_API_KEY", "").strip()
+MCP_AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "").strip()
+MCP_PUBLIC_URL = os.getenv("MCP_PUBLIC_URL", "").strip().rstrip("/")
+
+
+# --------------------------------------------------
+# 2. Configuration
+# --------------------------------------------------
 
 API_BASE_URL = "https://api.cursor.com/v1"
 
 RUN_POLL_INTERVAL = 2
 RUN_TIMEOUT = 600
 
-# Environment variables
-MCP_AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN")
-MCP_PUBLIC_URL = os.getenv("MCP_PUBLIC_URL", "").rstrip("/")
+SKILL_PATH = (
+    HERE
+    / ".cursor"
+    / "skills"
+    / "web-research"
+    / "SKILL.md"
+)
 
-CALCULATOR_MCP_URL = f"{MCP_PUBLIC_URL}/mcp"
+# --------------------------------------------------
+# 3. Validate configuration
+# --------------------------------------------------
 
-def load_api_key() -> str:
-    key = os.getenv("CURSOR_API_KEY", "").strip()
+def validate_config():
 
-    if key:
-        return key
+    missing = []
 
-    return key
+    if not CURSOR_API_KEY:
+        missing.append("CURSOR_API_KEY")
+
+    if not MCP_AUTH_TOKEN:
+        missing.append("MCP_AUTH_TOKEN")
+
+    if not MCP_PUBLIC_URL:
+        missing.append("MCP_PUBLIC_URL")
+
+    if missing:
+        raise ValueError(
+            "Missing environment variables: " + ", ".join(missing)
+        )
+
+
+# --------------------------------------------------
+# 4. Load research skill
+# --------------------------------------------------
+
+def load_research_skill() -> str:
+
+    if not SKILL_PATH.is_file():
+        raise FileNotFoundError(
+            f"Research skill not founded: {SKILL_PATH}"
+        )
+
+    return SKILL_PATH.read_text(encoding="utf-8")
+
+
+# --------------------------------------------------
+# 5. Build dynamic research prompt
+# --------------------------------------------------
+
+def build_prompt(topic: str) -> str:
+
+    if not topic.strip():
+        raise ValueError("Research topic cannot be empty")
+
+    skill = load_research_skill()
+
+    prompt = f"""
+You are an autonomous web research agent.
+
+Follow the research workflow and rules in the skill below.
+
+========== WEB RESEARCH SKILL ==========
+
+{skill}
+
+========== END OF SKILL ==========
+
+# User Research Question
+
+{topic}
+
+# Additional instructions
+
+1. Use the available web-research MCP tools.
+2. Search multiple sources when appropriate.
+3. Read relevant webpages using fetch_page.
+4. Verify important claims against reliable sources.
+5. Produce the research report using the skill's structure.
+6. Include actual source URLs.
+7. Do not invent information or citations.
+
+Start researching the user's question now.
+"""
+
+    return prompt
+
+# --------------------------------------------------
+# 6. Cursor API request
+# --------------------------------------------------
+
 
 def cursor_api_request(
     path: str,
-    api_key: str,
     payload: dict | None = None
 ) -> dict:
 
@@ -46,7 +138,7 @@ def cursor_api_request(
     )
 
     credentials = base64.b64encode(
-        f"{api_key}:".encode("utf-8")
+        f"{CURSOR_API_KEY}:".encode("utf-8")
     ).decode("ascii")
 
     request = urllib.request.Request(
@@ -61,52 +153,63 @@ def cursor_api_request(
 
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
-
             return json.loads(
                 response.read().decode("utf-8")
             )
 
     except urllib.error.HTTPError as error:
-        print("HTTP_Error: ", error.code)
-        print(error.read().decode("utf-8", errors="replace"))
-
+        print("HTTP Error:", error.code)
+        print(
+            error.read().decode(
+                "utf-8",
+                errors="replace"
+            )
+        )
         raise
 
-def ask_cursor(prompt: str) -> str:
 
-    api_key = load_api_key()
+# --------------------------------------------------
+# 7. MCP server configuration
+# --------------------------------------------------
 
-    if not api_key:
-        raise ValueError("CURSOR_API_KEY not found")
+def get_mcp_servers() -> list[dict]:
 
-    if not MCP_AUTH_TOKEN:
-        raise ValueError("MCP_AUTH_TOKEN not found")
-
-    if not MCP_PUBLIC_URL:
-        raise ValueError("MCP_PUBLIC_URL not found")
-
-    # Config MCP Servers for Cursor
-    mcp_servers = [
+    return [
         {
-            "name": "calculator",
+            "name": "web-research",
             "type": "http",
-            "url": CALCULATOR_MCP_URL,
+            "url": f"{MCP_PUBLIC_URL}/mcp",
             "headers": {
                 "Authorization": f"Bearer {MCP_AUTH_TOKEN}"
-            }            
+            },
         }
     ]
 
-    # Create Cursor Cloud Agent
+
+# --------------------------------------------------
+# 8. Create and run Cursor agent
+# --------------------------------------------------
+
+def ask_cursor(topic: str) -> str:
+
+    validate_config()
+
+    prompt = build_prompt(topic)
+
+    payload = {
+        "prompt": {
+            "text": prompt
+        },
+
+        # Connect the remote Web Research MCP server.
+        "mcpServers": get_mcp_servers(),
+    }
+
+    print("\nCreating Cursor Cloud Agent...")
+
     created = cursor_api_request(
         "/agents",
-        api_key,
-        {
-            "prompt": {
-                "text": prompt,
-            },
-            "mcpServers": mcp_servers,
-        }
+        payload
     )
 
     agent_id = urllib.parse.quote(
@@ -121,53 +224,57 @@ def ask_cursor(prompt: str) -> str:
 
     run_path = f"/agents/{agent_id}/runs/{run_id}"
 
+    print("Agent ID:", agent_id)
+    print("Run ID:", run_id)
+    print("Waiting for agent...")
+
     deadline = time.monotonic() + RUN_TIMEOUT
 
-    # Poll agent execution
     while True:
-        run = cursor_api_request(
-            run_path,
-            api_key
-        )
+
+        run = cursor_api_request(run_path)
 
         status = run["status"]
 
-        print(f"Agent status: {status}")
+        print("Status:", status)
 
         if status == "FINISHED":
-            return run["result"]
+            return run.get("result", "")
 
         if status in {"ERROR", "CANCELLED", "EXPIRED"}:
             raise RuntimeError(
-                f"Cursor Agent ended with status {status}"
+                f"Cursor Agent ended with status: {status}"
             )
 
         if time.monotonic() >= deadline:
             raise TimeoutError(
-                "Cursor Cloud Agent timed out"
+                "Cursor Agent did not finish in time"
             )
 
         time.sleep(RUN_POLL_INTERVAL)
 
+
+# --------------------------------------------------
+# 9. Main application
+# --------------------------------------------------
+
 if __name__ == "__main__":
-    prompt = """
-    You have access to a calculator MCP server.
 
-    Use its multiply tool to calculate:
+    validate_config()
 
-    125 * 8
+    print("=" * 50)
+    print("AUTONOMOUS WEB RESEARCH AGENT")
+    print("=" * 50)
 
-    Do not calculate mentally.
+    topic = input("\nWhat would you like to research? ")
 
-    Explain:
-    1. Which MCP tool you called.
-    2. The arguments you provided.
-    3. The result returned by the tool.
-    """
+    print("\nResearch topic:", topic)
 
-    print("Question:", prompt)
+    answer = ask_cursor(topic)
 
-    answer = ask_cursor(prompt)
+    print("\n")
+    print("=" * 60)
+    print("RESEARCH REPORT")
+    print("=" * 60)
 
-    print("\nAnswer:")
     print(answer)
